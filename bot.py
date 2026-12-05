@@ -1,14 +1,19 @@
 import asyncio
+import html
 import os
-import sqlite3
 import time
 from datetime import datetime
+from urllib.parse import quote
 
 import aiohttp
+import psycopg2
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
+    BotCommand,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -34,73 +39,111 @@ USERS_PER_PAGE = 8  # пользователей на страницу в адм
 # Тарифы VIP за Telegram Stars: {дней: цена в звёздах}. Меняй под себя.
 VIP_PLANS = {7: 50, 30: 150, 90: 350}
 
-bot = Bot(TOKEN)
+bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
-# ---------------- БАЗА ----------------
-db = sqlite3.connect(os.getenv("DB_PATH", "bot.db"))
-db.executescript(
-    """
-CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY,
-    gender TEXT,
-    vip_until INTEGER DEFAULT 0,
-    referrer INTEGER,
-    refs INTEGER DEFAULT 0,
-    banned INTEGER DEFAULT 0,
-    msgs INTEGER DEFAULT 0,
-    ref_paid INTEGER DEFAULT 0,
-    username TEXT,
-    name TEXT,
-    created INTEGER DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS photos (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER,
-    file_id TEXT,
-    ts TEXT DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE IF NOT EXISTS reports (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    reporter INTEGER,
-    target INTEGER,
-    ts TEXT DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE IF NOT EXISTS payments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER,
-    charge_id TEXT UNIQUE,
-    stars INTEGER,
-    days INTEGER,
-    refunded INTEGER DEFAULT 0,
-    ts TEXT DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE IF NOT EXISTS ref_rewards (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    referrer INTEGER,
-    invited INTEGER UNIQUE,
-    ts TEXT DEFAULT CURRENT_TIMESTAMP
-);
-"""
-)
-# миграция для старых баз
-for _col in (
-    "msgs INTEGER DEFAULT 0",
-    "ref_paid INTEGER DEFAULT 0",
-    "username TEXT",
-    "name TEXT",
-    "created INTEGER DEFAULT 0",
-):
+# ---------------- БАЗА (PostgreSQL) ----------------
+DATABASE_URL = os.getenv("DATABASE_URL")
+if not DATABASE_URL:
+    raise SystemExit(
+        "Не задана переменная окружения DATABASE_URL (строка подключения к Postgres)"
+    )
+
+
+class PG:
+    """Тонкая обёртка над psycopg2: интерфейс как у sqlite3 (execute/commit),
+    плюс автоматическое переподключение, если бесплатная база «уснула»."""
+
+    def __init__(self, dsn: str):
+        self.dsn = dsn
+        self.conn = None
+        self._connect()
+
+    def _connect(self):
+        self.conn = psycopg2.connect(self.dsn, connect_timeout=15)
+        self.conn.autocommit = True  # каждый запрос сохраняется сразу
+
+    def execute(self, sql: str, params=()):
+        sql = sql.replace("?", "%s")
+        for attempt in (1, 2):
+            try:
+                cur = self.conn.cursor()
+                cur.execute(sql, params)
+                return cur
+            except (psycopg2.OperationalError, psycopg2.InterfaceError):
+                if attempt == 2:
+                    raise
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+                self._connect()
+
+    def commit(self):
+        pass  # autocommit
+
+
+db = PG(DATABASE_URL)
+
+SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS users (
+        id BIGINT PRIMARY KEY,
+        gender TEXT,
+        vip_until BIGINT DEFAULT 0,
+        referrer BIGINT,
+        refs INTEGER DEFAULT 0,
+        banned INTEGER DEFAULT 0,
+        msgs INTEGER DEFAULT 0,
+        ref_paid INTEGER DEFAULT 0,
+        username TEXT,
+        name TEXT,
+        created BIGINT DEFAULT 0
+    )""",
+    """CREATE TABLE IF NOT EXISTS photos (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT,
+        file_id TEXT,
+        ts TIMESTAMP DEFAULT now()
+    )""",
+    """CREATE TABLE IF NOT EXISTS reports (
+        id BIGSERIAL PRIMARY KEY,
+        reporter BIGINT,
+        target BIGINT,
+        ts TIMESTAMP DEFAULT now()
+    )""",
+    """CREATE TABLE IF NOT EXISTS payments (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT,
+        charge_id TEXT UNIQUE,
+        stars INTEGER,
+        days INTEGER,
+        refunded INTEGER DEFAULT 0,
+        ts TIMESTAMP DEFAULT now()
+    )""",
+    """CREATE TABLE IF NOT EXISTS ref_rewards (
+        id BIGSERIAL PRIMARY KEY,
+        referrer BIGINT,
+        invited BIGINT UNIQUE,
+        ts TIMESTAMP DEFAULT now()
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_photos_user ON photos (user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_reports_target ON reports (target)",
+    "CREATE INDEX IF NOT EXISTS idx_users_referrer ON users (referrer)",
+]
+for _stmt in SCHEMA:
     try:
-        db.execute(f"ALTER TABLE users ADD COLUMN {_col}")
-    except sqlite3.OperationalError:
-        pass  # колонка уже есть
-db.commit()
+        db.execute(_stmt)
+    except Exception as _e:  # например, гонка при одновременном старте двух копий
+        print("schema warning:", _e)
+
+
+def esc(s) -> str:
+    return html.escape(str(s)) if s is not None else ""
 
 
 def ensure_user(uid: int) -> bool:
     cur = db.execute(
-        "INSERT OR IGNORE INTO users (id, created) VALUES (?, ?)",
+        "INSERT INTO users (id, created) VALUES (?, ?) ON CONFLICT (id) DO NOTHING",
         (uid, int(time.time())),
     )
     db.commit()
@@ -153,43 +196,100 @@ admin_wait: set[int] = set()  # админ ждёт ввода ID
 PRIVATE = F.chat.type == "private"
 ADMIN = F.from_user.id == ADMIN_ID
 
-# ---------------- КНОПКИ ----------------
-BTN_SEARCH = "🔎 Поиск"
+# ---------------- ОФОРМЛЕНИЕ ----------------
+LINE = "━━━━━━━━━━━━━━"
+
+BTN_SEARCH = "🚀 Найти собеседника"
 BTN_NEXT = "⏭ Следующий"
 BTN_STOP = "⛔ Стоп"
-BTN_SEARCH_M = "👨 Искать парня 💎"
-BTN_SEARCH_F = "👩 Искать девушку 💎"
+BTN_SEARCH_M = "👨 Парня 💎"
+BTN_SEARCH_F = "👩 Девушку 💎"
 BTN_VIP = "💎 VIP"
-BTN_REF = "👥 Пригласить друга"
-BTN_REPORT = "🚩 Пожаловаться"
+BTN_REF = "👥 Друзья"
+BTN_REPORT = "🚩 Жалоба"
 BTN_HELP = "ℹ️ Помощь"
 BTN_ADMIN = "🛠 Админ-панель"
+
+# старые подписи кнопок: у пользователей может остаться прежняя клавиатура
+T_SEARCH = {BTN_SEARCH, BTN_NEXT, "🔎 Поиск"}
+T_SEARCH_M = {BTN_SEARCH_M, "👨 Искать парня 💎"}
+T_SEARCH_F = {BTN_SEARCH_F, "👩 Искать девушку 💎"}
+T_STOP = {BTN_STOP}
+T_VIP = {BTN_VIP}
+T_REF = {BTN_REF, "👥 Пригласить друга"}
+T_REPORT = {BTN_REPORT, "🚩 Пожаловаться"}
+T_HELP = {BTN_HELP}
+
+
+def kb(*rows) -> InlineKeyboardMarkup:
+    """rows: списки (текст, callback_data)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows
+        ]
+    )
 
 
 def main_kb(uid: int) -> ReplyKeyboardMarkup:
     rows = [
-        [KeyboardButton(text=BTN_SEARCH), KeyboardButton(text=BTN_NEXT), KeyboardButton(text=BTN_STOP)],
+        [KeyboardButton(text=BTN_SEARCH)],
+        [KeyboardButton(text=BTN_NEXT), KeyboardButton(text=BTN_STOP)],
         [KeyboardButton(text=BTN_SEARCH_M), KeyboardButton(text=BTN_SEARCH_F)],
         [KeyboardButton(text=BTN_VIP), KeyboardButton(text=BTN_REF)],
         [KeyboardButton(text=BTN_REPORT), KeyboardButton(text=BTN_HELP)],
     ]
     if uid == ADMIN_ID:
         rows.append([KeyboardButton(text=BTN_ADMIN)])
-    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+    return ReplyKeyboardMarkup(
+        keyboard=rows,
+        resize_keyboard=True,
+        input_field_placeholder="Напиши сообщение собеседнику…",
+    )
 
 
 HELP = (
-    "Анонимный чат 🎭\n\n"
-    "Пользуйся кнопками внизу или командами:\n"
-    "/search — найти собеседника\n"
-    "/next — следующий\n"
-    "/stop — завершить диалог\n"
-    "/report — пожаловаться на собеседника\n"
-    "/vip — статус VIP\n"
-    "/ref — пригласить друга\n\n"
-    "⚠️ Для модерации администратор может видеть ID и имя аккаунта, "
-    "а также фото, отправленные в чат. Собеседнику твои данные не показываются."
+    "<b>🎭 Анонимный чат</b>\n"
+    "<i>Знакомься с людьми без имён и профилей</i>\n\n"
+    f"{LINE}\n"
+    "🚀 <b>Найти собеседника</b> — случайный диалог\n"
+    "⏭ <b>Следующий</b> — сменить собеседника\n"
+    "💎 <b>VIP</b> — поиск парней и девушек\n"
+    "👥 <b>Друзья</b> — приглашай и получай VIP\n"
+    f"{LINE}\n\n"
+    "<blockquote>🔒 Собеседник не видит твой профиль. Для модерации администратор "
+    "может видеть ID, имя аккаунта и фото из чата.</blockquote>"
 )
+
+MATCH = (
+    "✨ <b>Собеседник найден!</b>\n\n"
+    "<i>Поздоровайся первым 👋</i>\n\n"
+    "<blockquote>/next — другой собеседник\n/stop — завершить диалог</blockquote>"
+)
+
+
+def vip_text(uid: int) -> str:
+    until = vip_until(uid)
+    if until > time.time():
+        left = int((until - time.time()) // 86400) + 1
+        status = f"🟢 <b>Активен</b> · осталось ~{left} дн."
+    else:
+        status = "🔴 <b>Не активен</b>"
+    return (
+        "<b>💎 VIP</b>\n\n"
+        f"Статус: {status}\n\n"
+        "<blockquote>👨👩 Поиск по полу: парней или девушек\n"
+        "⚡ Ты сам выбираешь, с кем общаться</blockquote>\n\n"
+        "Выбери тариф ⭐ или получи VIP бесплатно за друзей: кнопка «👥 Друзья»."
+    )
+
+
+def vip_kb() -> InlineKeyboardMarkup:
+    badges = ["", "🔥 ", "👑 "]
+    rows = []
+    for i, (d, s) in enumerate(VIP_PLANS.items()):
+        badge = badges[i] if i < len(badges) else ""
+        rows.append([(f"{badge}{d} дней · {s} ⭐", f"buy:{d}")])
+    return kb(*rows)
 
 
 # ---------------- MIDDLEWARE ----------------
@@ -210,7 +310,8 @@ async def leave(uid: int, notify: bool = True):
         pairs.pop(partner, None)
         if notify:
             await bot.send_message(
-                partner, "Собеседник вышел. Нажми «🔎 Поиск», чтобы найти нового."
+                partner,
+                "👋 <b>Собеседник вышел</b>\n\n<i>Нажми «🚀 Найти собеседника», чтобы продолжить.</i>",
             )
 
 
@@ -223,22 +324,18 @@ async def start(m: Message, command: CommandObject):
 
     arg = command.args or ""
     if is_new and arg.startswith("ref_") and arg[4:].isdigit():
-        ref = int(arg[4:])
-        if ref != uid and user_exists(ref):
+        ref_id = int(arg[4:])
+        if ref_id != uid and user_exists(ref_id):
             # награда придёт позже, см. count_message()
-            db.execute("UPDATE users SET referrer=? WHERE id=?", (ref, uid))
+            db.execute("UPDATE users SET referrer=? WHERE id=?", (ref_id, uid))
             db.commit()
 
     if not get_gender(uid):
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="👨 Парень", callback_data="g:m"),
-                    InlineKeyboardButton(text="👩 Девушка", callback_data="g:f"),
-                ]
-            ]
+        await m.answer(
+            "<b>👋 Добро пожаловать!</b>\n\n"
+            "Выбери свой пол — так работает подбор собеседников.",
+            reply_markup=kb([("👨 Парень", "g:m"), ("👩 Девушка", "g:f")]),
         )
-        await m.answer("Выбери свой пол:", reply_markup=kb)
         return
     await m.answer(HELP, reply_markup=main_kb(uid))
 
@@ -253,55 +350,50 @@ async def set_gender(c: CallbackQuery):
     touch(c.from_user)
     db.execute("UPDATE users SET gender=? WHERE id=?", (c.data[2], uid))
     db.commit()
-    await c.message.edit_text("Пол сохранён ✅")
+    await c.message.edit_text("✅ <b>Пол сохранён</b>")
     await c.message.answer(HELP, reply_markup=main_kb(uid))
     await c.answer()
 
 
-@dp.message(F.text == BTN_HELP, PRIVATE)
+@dp.message(F.text.in_(T_HELP), PRIVATE)
 @dp.message(Command("help"), PRIVATE)
 async def help_cmd(m: Message):
     await m.answer(HELP, reply_markup=main_kb(m.from_user.id))
 
 
 # ---------------- РЕФЕРАЛКА / VIP ----------------
-@dp.message(F.text == BTN_REF, PRIVATE)
+@dp.message(F.text.in_(T_REF), PRIVATE)
 @dp.message(Command("ref"), PRIVATE)
 async def ref(m: Message):
     me = await bot.me()
     n = db.execute("SELECT refs FROM users WHERE id=?", (m.from_user.id,)).fetchone()
     link = f"https://t.me/{me.username}?start=ref_{m.from_user.id}"
+    share = (
+        "https://t.me/share/url?url="
+        + quote(link)
+        + "&text="
+        + quote("🎭 Анонимный чат — заходи!")
+    )
     await m.answer(
-        f"Твоя ссылка:\n{link}\n\n"
-        f"За каждого нового друга — {REF_DAYS} дн. VIP.\n"
-        f"Друг должен выбрать пол и отправить {REF_MIN_MSGS} сообщений "
-        f"в чате с незнакомым собеседником.\n"
-        f"Засчитано: {n[0] if n else 0}"
+        "<b>👥 Приглашай друзей</b>\n"
+        f"Получай <b>+{REF_DAYS} дн. VIP</b> за каждого друга\n\n"
+        f"{LINE}\n"
+        "🔗 <b>Твоя ссылка</b> (нажми, чтобы скопировать):\n"
+        f"<code>{link}</code>\n"
+        f"{LINE}\n\n"
+        f"<blockquote>Друг должен выбрать пол и отправить {REF_MIN_MSGS} сообщений "
+        "в чате с незнакомым собеседником.</blockquote>\n\n"
+        f"📊 Засчитано друзей: <b>{n[0] if n else 0}</b>",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="📤 Поделиться ссылкой", url=share)]]
+        ),
     )
 
 
-@dp.message(F.text == BTN_VIP, PRIVATE)
+@dp.message(F.text.in_(T_VIP), PRIVATE)
 @dp.message(Command("vip"), PRIVATE)
 async def vip(m: Message):
-    until = vip_until(m.from_user.id)
-    if until > time.time():
-        left = int((until - time.time()) // 86400) + 1
-        text = f"💎 VIP активен, осталось примерно {left} дн."
-    else:
-        text = "У тебя нет VIP."
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=f"{d} дн. — {s} ⭐", callback_data=f"buy:{d}")]
-            for d, s in VIP_PLANS.items()
-        ]
-    )
-    await m.answer(
-        text + "\n\nVIP даёт поиск по полу — кнопки «👨 Искать парня» "
-        "и «👩 Искать девушку».\n"
-        "Купить за звёзды Telegram ⭐ или получить бесплатно за друзей "
-        "(кнопка «👥 Пригласить друга»).",
-        reply_markup=kb,
-    )
+    await m.answer(vip_text(m.from_user.id), reply_markup=vip_kb())
 
 
 # ---------------- ОПЛАТА ЗВЁЗДАМИ ----------------
@@ -349,18 +441,25 @@ async def paid(m: Message):
         return
     ensure_user(uid)
     cur = db.execute(
-        "INSERT OR IGNORE INTO payments (user_id, charge_id, stars, days) VALUES (?, ?, ?, ?)",
+        "INSERT INTO payments (user_id, charge_id, stars, days) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT (charge_id) DO NOTHING RETURNING id",
         (uid, sp.telegram_payment_charge_id, sp.total_amount, days),
     )
-    db.commit()
-    if cur.rowcount == 0:
+    pay_row = cur.fetchone()
+    if pay_row is None:
         return  # этот платёж уже обработан
+    pay_id = pay_row[0]
     add_vip(uid, days)
-    await m.answer(f"✅ Оплата получена! VIP на {days} дн. активирован 💎")
+    await m.answer(
+        "🎉 <b>Оплата прошла!</b>\n\n"
+        f"💎 VIP на <b>{days} дн.</b> активирован.\n"
+        "<i>Теперь доступен поиск по полу.</i>"
+    )
     if ADMIN_ID:
         await bot.send_message(
             ADMIN_ID,
-            f"💰 Покупка VIP: user {uid}, {days} дн., {sp.total_amount} ⭐ (платёж #{cur.lastrowid})",
+            f"💰 <b>Покупка VIP</b>\nuser <code>{uid}</code> · {days} дн. · "
+            f"{sp.total_amount} ⭐ · платёж #{pay_id}",
         )
 
 
@@ -368,21 +467,23 @@ async def paid(m: Message):
 async def paysupport(m: Message, command: CommandObject):
     if not command.args:
         await m.answer(
-            "Проблема с оплатой? Напиши: /paysupport <описание проблемы>.\n"
-            "Администратор разберётся и при необходимости вернёт звёзды."
+            "<b>💬 Проблема с оплатой?</b>\n\n"
+            "Напиши: <code>/paysupport описание проблемы</code>\n"
+            "<i>Администратор разберётся и при необходимости вернёт звёзды.</i>"
         )
         return
     if ADMIN_ID:
         await bot.send_message(
-            ADMIN_ID, f"💬 Вопрос по оплате от {m.from_user.id}:\n{command.args[:500]}"
+            ADMIN_ID,
+            f"💬 <b>Вопрос по оплате</b> от <code>{m.from_user.id}</code>:\n{esc(command.args[:500])}",
         )
-    await m.answer("Сообщение отправлено администратору.")
+    await m.answer("✅ Сообщение отправлено администратору.")
 
 
 @dp.message(Command("refund"), PRIVATE, ADMIN)
 async def refund(m: Message, command: CommandObject):
     if not (command.args and command.args.isdigit()):
-        await m.answer("Использование: /refund <номер платежа>")
+        await m.answer("Использование: /refund [номер платежа]")
         return
     row = db.execute(
         "SELECT user_id, charge_id, days, refunded FROM payments WHERE id=?",
@@ -398,14 +499,14 @@ async def refund(m: Message, command: CommandObject):
     try:
         await bot.refund_star_payment(user_id=uid, telegram_payment_charge_id=charge)
     except Exception as e:
-        await m.answer(f"Не удалось вернуть звёзды: {e}")
+        await m.answer(f"Не удалось вернуть звёзды: {esc(e)}")
         return
     db.execute("UPDATE payments SET refunded=1 WHERE id=?", (int(command.args),))
     db.execute(
-        "UPDATE users SET vip_until=MAX(0, vip_until-?) WHERE id=?", (days * 86400, uid)
+        "UPDATE users SET vip_until=GREATEST(0, vip_until - ?) WHERE id=?", (days * 86400, uid)
     )
     db.commit()
-    await m.answer("Звёзды возвращены, VIP снят.")
+    await m.answer("✅ Звёзды возвращены, VIP снят.")
 
 
 # ---------------- ПОИСК ----------------
@@ -417,7 +518,11 @@ async def find(m: Message, pref):
         await m.answer("Сначала выбери пол: /start")
         return
     if pref and not is_vip(uid):
-        await m.answer("💎 Поиск по полу доступен только с VIP. Нажми «💎 VIP».")
+        await m.answer(
+            "<b>💎 Только для VIP</b>\n<i>Поиск по полу открывается с VIP.</i>\n\n"
+            + vip_text(uid),
+            reply_markup=vip_kb(),
+        )
         return
 
     await leave(uid)
@@ -431,48 +536,53 @@ async def find(m: Message, pref):
             continue
         del waiting[w]
         pairs[uid], pairs[w] = w, uid
-        await m.answer("✅ Собеседник найден. Пиши!")
-        await bot.send_message(w, "✅ Собеседник найден. Пиши!")
+        await m.answer(MATCH)
+        await bot.send_message(w, MATCH)
         await notify_admin_panel(uid, w)
         return
 
     waiting[uid] = pref
-    await m.answer("🔎 Ищу собеседника...")
+    target = {"m": "парня 👨", "f": "девушку 👩"}.get(pref, "собеседника")
+    await m.answer(
+        f"🔎 <b>Ищу {target}…</b>\n<i>Как только найду, сразу напишу.</i>"
+    )
 
 
-@dp.message(F.text.in_({BTN_SEARCH, BTN_NEXT}), PRIVATE)
+@dp.message(F.text.in_(T_SEARCH), PRIVATE)
 @dp.message(Command("search", "next"), PRIVATE)
 async def h_search(m: Message):
     await find(m, None)
 
 
-@dp.message(F.text == BTN_SEARCH_M, PRIVATE)
+@dp.message(F.text.in_(T_SEARCH_M), PRIVATE)
 @dp.message(Command("search_m"), PRIVATE)
 async def h_search_m(m: Message):
     await find(m, "m")
 
 
-@dp.message(F.text == BTN_SEARCH_F, PRIVATE)
+@dp.message(F.text.in_(T_SEARCH_F), PRIVATE)
 @dp.message(Command("search_f"), PRIVATE)
 async def h_search_f(m: Message):
     await find(m, "f")
 
 
-@dp.message(F.text == BTN_STOP, PRIVATE)
+@dp.message(F.text.in_(T_STOP), PRIVATE)
 @dp.message(Command("stop"), PRIVATE)
 async def stop(m: Message):
     await leave(m.from_user.id)
-    await m.answer("Диалог завершён. Нажми «🔎 Поиск», чтобы найти нового.")
+    await m.answer(
+        "⛔ <b>Диалог завершён</b>\n\n<i>Нажми «🚀 Найти собеседника», чтобы начать новый.</i>"
+    )
 
 
 # ---------------- ЖАЛОБЫ / БАН ----------------
-@dp.message(F.text == BTN_REPORT, PRIVATE)
+@dp.message(F.text.in_(T_REPORT), PRIVATE)
 @dp.message(Command("report"), PRIVATE)
 async def report(m: Message):
     uid = m.from_user.id
     target = pairs.get(uid)
     if not target:
-        await m.answer("Ты не в диалоге.")
+        await m.answer("💤 <b>Ты сейчас не в диалоге</b>")
         return
     db.execute("INSERT INTO reports (reporter, target) VALUES (?, ?)", (uid, target))
     db.commit()
@@ -480,17 +590,14 @@ async def report(m: Message):
         "SELECT COUNT(DISTINCT reporter) FROM reports WHERE target=?", (target,)
     ).fetchone()[0]
     await leave(uid)
-    await m.answer("Жалоба отправлена, диалог завершён. Спасибо!")
+    await m.answer(
+        "🚩 <b>Жалоба отправлена</b>\n\n<i>Диалог завершён. Спасибо, мы разберёмся!</i>"
+    )
     if ADMIN_ID:
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="👤 Открыть профиль", callback_data=f"adm:u:{target}")]
-            ]
-        )
         await bot.send_message(
             ADMIN_ID,
-            f"🚩 Жалоба на {target} (от разных людей: {n})",
-            reply_markup=kb,
+            f"🚩 <b>Жалоба</b> на <code>{target}</code>\nОт разных людей: <b>{n}</b>",
+            reply_markup=kb([("👤 Открыть профиль", f"adm:u:{target}")]),
         )
     if n >= AUTOBAN_AT:
         await do_ban(target)
@@ -504,7 +611,7 @@ async def do_ban(uid: int):
     if row and row[0] and row[1] == 1:
         # награда за забаненного реферала отзывается
         db.execute(
-            "UPDATE users SET vip_until=MAX(0, vip_until-?) WHERE id=?",
+            "UPDATE users SET vip_until=GREATEST(0, vip_until - ?) WHERE id=?",
             (REF_DAYS * 86400, row[0]),
         )
         db.execute("UPDATE users SET ref_paid=3 WHERE id=?", (uid,))
@@ -518,15 +625,15 @@ def stats_text() -> str:
     q = lambda s, a=(): db.execute(s, a).fetchone()[0]
     now = int(time.time())
     return (
-        "📊 Статистика\n\n"
-        f"Пользователей: {q('SELECT COUNT(*) FROM users')}\n"
-        f"VIP сейчас: {q('SELECT COUNT(*) FROM users WHERE vip_until>?', (now,))}\n"
-        f"Забанено: {q('SELECT COUNT(*) FROM users WHERE banned=1')}\n"
-        f"Фото: {q('SELECT COUNT(*) FROM photos')}\n"
-        f"Жалоб: {q('SELECT COUNT(*) FROM reports')}\n"
-        f"Покупок VIP: {q('SELECT COUNT(*) FROM payments WHERE refunded=0')} "
-        f"на {q('SELECT COALESCE(SUM(stars), 0) FROM payments WHERE refunded=0')} ⭐\n"
-        f"В диалогах: {len(pairs)} | в поиске: {len(waiting)}"
+        "<b>📊 Статистика</b>\n\n"
+        f"👥 Пользователей: <b>{q('SELECT COUNT(*) FROM users')}</b>\n"
+        f"💎 VIP сейчас: <b>{q('SELECT COUNT(*) FROM users WHERE vip_until>?', (now,))}</b>\n"
+        f"🚫 Забанено: <b>{q('SELECT COUNT(*) FROM users WHERE banned=1')}</b>\n"
+        f"🖼 Фото: <b>{q('SELECT COUNT(*) FROM photos')}</b>\n"
+        f"🚩 Жалоб: <b>{q('SELECT COUNT(*) FROM reports')}</b>\n"
+        f"💰 Покупок VIP: <b>{q('SELECT COUNT(*) FROM payments WHERE refunded=0')}</b> "
+        f"на <b>{q('SELECT COALESCE(SUM(stars), 0) FROM payments WHERE refunded=0')}</b> ⭐\n\n"
+        f"💬 В диалогах: <b>{len(pairs)}</b> · 🔎 в поиске: <b>{len(waiting)}</b>"
     )
 
 
@@ -536,11 +643,12 @@ def refs_text(uid: int) -> str:
     ).fetchall()
     if not rows:
         return "Рефералов нет."
-    status = {0: "ожидает", 1: "засчитан", 2: "не засчитан", 3: "отозван"}
-    return "\n".join(
-        f"{rid} | сообщений: {msgs} | {status.get(paid, '?')}{' | БАН' if banned else ''}"
+    status = {0: "⏳ ожидает", 1: "✅ засчитан", 2: "➖ не засчитан", 3: "↩️ отозван"}
+    lines = [
+        f"<code>{rid}</code> · сообщений: {msgs} · {status.get(paid, '?')}{' · 🚫' if banned else ''}"
         for rid, msgs, paid, banned in rows[:50]
-    )
+    ]
+    return "<b>👥 Приглашённые</b>\n\n" + "\n".join(lines)
 
 
 def profile(uid: int):
@@ -558,8 +666,8 @@ def profile(uid: int):
     photos_n = q("SELECT COUNT(*) FROM photos WHERE user_id=?")
     invited = q("SELECT COUNT(*) FROM users WHERE referrer=?")
     gl = {"m": "👨 парень", "f": "👩 девушка"}.get(gender, "не выбран")
-    vip_text = (
-        "до " + datetime.fromtimestamp(vip_ts).strftime("%d.%m.%Y")
+    vip_text_ = (
+        "💎 до " + datetime.fromtimestamp(vip_ts).strftime("%d.%m.%Y")
         if vip_ts > time.time()
         else "нет"
     )
@@ -568,58 +676,42 @@ def profile(uid: int):
         "в диалоге" if uid in pairs else "в поиске" if uid in waiting else "не в диалоге"
     )
     text = (
-        "👤 Профиль\n\n"
-        f"ID: {uid}\n"
-        f"Имя: {name or '—'}\n"
-        f"Username: {'@' + username if username else '—'}\n"
-        f"Пол: {gl}\n"
-        f"VIP: {vip_text}\n"
-        f"Статус: {'🚫 забанен' if banned else 'активен'} ({state})\n"
-        f"Регистрация: {reg}\n"
-        f"Сообщений: {msgs}\n"
-        f"Фото: {photos_n}\n"
-        f"Жалоб на него: {reports_on}\n"
-        f"Пригласил: {referrer or '—'}\n"
-        f"Приглашено им: {invited} (засчитано: {refs})"
+        "<b>👤 Профиль</b>\n"
+        f"{LINE}\n"
+        f"🆔 ID: <code>{uid}</code>\n"
+        f"📛 Имя: {esc(name) or '—'}\n"
+        f"🔗 Username: {'@' + esc(username) if username else '—'}\n"
+        f"⚧ Пол: {gl}\n"
+        f"💎 VIP: {vip_text_}\n"
+        f"📍 Статус: {'🚫 <b>забанен</b>' if banned else '🟢 активен'} ({state})\n"
+        f"{LINE}\n"
+        f"📅 Регистрация: {reg}\n"
+        f"💬 Сообщений: <b>{msgs}</b>\n"
+        f"🖼 Фото: <b>{photos_n}</b>\n"
+        f"🚩 Жалоб на него: <b>{reports_on}</b>\n"
+        f"👥 Пригласил его: {('<code>' + str(referrer) + '</code>') if referrer else '—'}\n"
+        f"🤝 Привёл друзей: <b>{invited}</b> (засчитано: {refs})"
     )
     ban_btn = (
-        InlineKeyboardButton(text="✅ Разбанить", callback_data=f"adm:unban:{uid}")
-        if banned
-        else InlineKeyboardButton(text="🚫 Забанить", callback_data=f"adm:ban:{uid}")
+        ("✅ Разбанить", f"adm:unban:{uid}") if banned else ("🚫 Забанить", f"adm:ban:{uid}")
     )
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [ban_btn, InlineKeyboardButton(text="💎 +7 дн.", callback_data=f"adm:vip:{uid}:7")],
-            [
-                InlineKeyboardButton(text="🖼 Фото", callback_data=f"adm:uphotos:{uid}"),
-                InlineKeyboardButton(text="👥 Приглашённые", callback_data=f"adm:refs:{uid}"),
-            ],
-            [InlineKeyboardButton(text="⬅️ В меню", callback_data="adm:menu")],
-        ]
+    return text, kb(
+        [ban_btn, ("💎 +7 дн.", f"adm:vip:{uid}:7")],
+        [("🖼 Фото", f"adm:uphotos:{uid}"), ("👥 Приглашённые", f"adm:refs:{uid}")],
+        [("⬅️ В меню", "adm:menu")],
     )
-    return text, kb
 
 
 def adm_menu_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="📊 Статистика", callback_data="adm:stats"),
-                InlineKeyboardButton(text="🖼 Все фото", callback_data="adm:photos:1"),
-            ],
-            [
-                InlineKeyboardButton(text="👥 Пользователи", callback_data="adm:users:1"),
-                InlineKeyboardButton(text="🚩 Жалобы", callback_data="adm:reports"),
-            ],
-            [InlineKeyboardButton(text="🔍 Найти по ID", callback_data="adm:find")],
-        ]
+    return kb(
+        [("📊 Статистика", "adm:stats"), ("🖼 Все фото", "adm:photos:1")],
+        [("👥 Пользователи", "adm:users:1"), ("🚩 Жалобы", "adm:reports")],
+        [("🔍 Найти по ID", "adm:find")],
     )
 
 
 def back_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="⬅️ В меню", callback_data="adm:menu")]]
-    )
+    return kb([("⬅️ В меню", "adm:menu")])
 
 
 def users_page(page: int):
@@ -635,16 +727,16 @@ def users_page(page: int):
         gl = {"m": "👨", "f": "👩"}.get(g, "❔")
         mark = "🚫" if banned else ("💎" if vip_ts > now else "")
         label = f"{gl}{mark} {uid} {name or ''}"[:60]
-        buttons.append([InlineKeyboardButton(text=label, callback_data=f"adm:u:{uid}")])
+        buttons.append([(label, f"adm:u:{uid}")])
     nav = []
     if page > 1:
-        nav.append(InlineKeyboardButton(text="◀️", callback_data=f"adm:users:{page - 1}"))
+        nav.append(("◀️", f"adm:users:{page - 1}"))
     if page * USERS_PER_PAGE < total:
-        nav.append(InlineKeyboardButton(text="▶️", callback_data=f"adm:users:{page + 1}"))
+        nav.append(("▶️", f"adm:users:{page + 1}"))
     if nav:
         buttons.append(nav)
-    buttons.append([InlineKeyboardButton(text="⬅️ В меню", callback_data="adm:menu")])
-    return f"👥 Пользователи: {total}, стр. {page}", InlineKeyboardMarkup(inline_keyboard=buttons)
+    buttons.append([("⬅️ В меню", "adm:menu")])
+    return f"<b>👥 Пользователи</b>: {total} · стр. {page}", kb(*buttons)
 
 
 def reports_page():
@@ -652,13 +744,10 @@ def reports_page():
         "SELECT target, COUNT(DISTINCT reporter) c FROM reports "
         "GROUP BY target ORDER BY c DESC LIMIT 10"
     ).fetchall()
-    buttons = [
-        [InlineKeyboardButton(text=f"{t} — жалоб: {c}", callback_data=f"adm:u:{t}")]
-        for t, c in rows
-    ]
-    buttons.append([InlineKeyboardButton(text="⬅️ В меню", callback_data="adm:menu")])
-    text = "🚩 Больше всего жалоб:" if rows else "Жалоб пока нет."
-    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+    buttons = [[(f"{t} — жалоб: {c}", f"adm:u:{t}")] for t, c in rows]
+    buttons.append([("⬅️ В меню", "adm:menu")])
+    text = "<b>🚩 Больше всего жалоб</b>" if rows else "Жалоб пока нет."
+    return text, kb(*buttons)
 
 
 async def send_photos(chat_id: int, page: int, user_id: int | None = None):
@@ -671,25 +760,25 @@ async def send_photos(chat_id: int, page: int, user_id: int | None = None):
         args + (PAGE, (page - 1) * PAGE),
     ).fetchall()
     if not rows:
-        await bot.send_message(chat_id, f"Фото нет. Всего: {total}")
+        await bot.send_message(chat_id, f"🖼 Фото нет. Всего: {total}")
         return
     media = [
         InputMediaPhoto(media=fid, caption=f"#{pid} | user {uid}") for pid, uid, fid in rows
     ]
     await bot.send_media_group(chat_id, media)
     pages = (total + PAGE - 1) // PAGE
-    kb = None
+    markup = None
     if page < pages:
         cb = f"adm:uphotos:{user_id}:{page + 1}" if user_id else f"adm:photos:{page + 1}"
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="➡️ Дальше", callback_data=cb)]]
-        )
-    await bot.send_message(chat_id, f"Страница {page}/{pages}, всего: {total}", reply_markup=kb)
+        markup = kb([("➡️ Дальше", cb)])
+    await bot.send_message(
+        chat_id, f"🖼 Страница <b>{page}/{pages}</b> · всего: {total}", reply_markup=markup
+    )
 
 
-async def edit(msg: Message, text: str, kb=None):
+async def edit(msg: Message, text: str, markup=None):
     try:
-        await msg.edit_text(text, reply_markup=kb)
+        await msg.edit_text(text, reply_markup=markup)
     except Exception:
         pass  # например, текст не изменился
 
@@ -714,29 +803,22 @@ def peer_panel(uid: int):
     q = lambda s: db.execute(s, (uid,)).fetchone()[0]
     gl = {"m": "👨 парень", "f": "👩 девушка"}.get(gender, "не выбран")
     text = (
-        "🛠 Панель собеседника\n\n"
-        f"ID: {uid}\n"
-        f"Имя: {name or '—'}\n"
-        f"Username: {'@' + username if username else '—'}\n"
-        f"Пол: {gl}\n"
-        f"VIP: {'да' if vip_ts > time.time() else 'нет'}\n"
-        f"Сообщений: {msgs}\n"
-        f"Фото: {q('SELECT COUNT(*) FROM photos WHERE user_id=?')}\n"
-        f"Жалоб: {q('SELECT COUNT(DISTINCT reporter) FROM reports WHERE target=?')}"
+        "<b>🛠 Панель собеседника</b>\n"
+        f"{LINE}\n"
+        f"🆔 ID: <code>{uid}</code>\n"
+        f"📛 Имя: {esc(name) or '—'}\n"
+        f"🔗 Username: {'@' + esc(username) if username else '—'}\n"
+        f"⚧ Пол: {gl}\n"
+        f"💎 VIP: {'да' if vip_ts > time.time() else 'нет'}\n"
+        f"{LINE}\n"
+        f"💬 Сообщений: <b>{msgs}</b>\n"
+        f"🖼 Фото: <b>{q('SELECT COUNT(*) FROM photos WHERE user_id=?')}</b>\n"
+        f"🚩 Жалоб: <b>{q('SELECT COUNT(DISTINCT reporter) FROM reports WHERE target=?')}</b>"
     )
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🚫 Бан и выход", callback_data=f"adm:pban:{uid}"),
-                InlineKeyboardButton(text="🖼 Фото", callback_data=f"adm:uphotos:{uid}"),
-            ],
-            [
-                InlineKeyboardButton(text="👤 Полный профиль", callback_data=f"adm:u:{uid}"),
-                InlineKeyboardButton(text="🔄 Обновить", callback_data=f"adm:peer:{uid}"),
-            ],
-        ]
+    return text, kb(
+        [("🚫 Бан и выход", f"adm:pban:{uid}"), ("🖼 Фото", f"adm:uphotos:{uid}")],
+        [("👤 Полный профиль", f"adm:u:{uid}"), ("🔄 Обновить", f"adm:peer:{uid}")],
     )
-    return text, kb
 
 
 async def notify_admin_panel(a: int, b: int):
@@ -756,7 +838,7 @@ async def notify_admin_panel(a: int, b: int):
 async def panel_cmd(m: Message):
     peer = pairs.get(m.from_user.id)
     if not peer:
-        await m.answer("Ты сейчас не в диалоге.")
+        await m.answer("💤 Ты сейчас не в диалоге.")
         return
     p = peer_panel(peer)
     if p:
@@ -767,7 +849,7 @@ async def panel_cmd(m: Message):
 @dp.message(F.text == BTN_ADMIN, PRIVATE, ADMIN)
 @dp.message(Command("admin"), PRIVATE, ADMIN)
 async def admin_panel(m: Message):
-    await m.answer("🛠 Админ-панель", reply_markup=adm_menu_kb())
+    await m.answer("<b>🛠 Админ-панель</b>", reply_markup=adm_menu_kb())
 
 
 @dp.callback_query(F.data.startswith("adm:"), F.from_user.id == ADMIN_ID)
@@ -776,15 +858,15 @@ async def adm_cb(c: CallbackQuery):
     act, msg = p[1], c.message
     await c.answer()
     if act == "menu":
-        await edit(msg, "🛠 Админ-панель", adm_menu_kb())
+        await edit(msg, "<b>🛠 Админ-панель</b>", adm_menu_kb())
     elif act == "stats":
         await edit(msg, stats_text(), back_kb())
     elif act == "users":
-        text, kb = users_page(int(p[2]))
-        await edit(msg, text, kb)
+        text, markup = users_page(int(p[2]))
+        await edit(msg, text, markup)
     elif act == "reports":
-        text, kb = reports_page()
-        await edit(msg, text, kb)
+        text, markup = reports_page()
+        await edit(msg, text, markup)
     elif act == "find":
         admin_wait.add(c.from_user.id)
         await edit(msg, "🔍 Пришли числовой ID пользователя.", back_kb())
@@ -807,19 +889,18 @@ async def adm_cb(c: CallbackQuery):
     elif act == "peer":
         uid = int(p[2])
         if pairs.get(ADMIN_ID) != uid:
-            kb = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text="👤 Профиль", callback_data=f"adm:u:{uid}")]
-                ]
+            await edit(
+                msg,
+                f"Диалог с <code>{uid}</code> уже завершён.",
+                kb([("👤 Профиль", f"adm:u:{uid}")]),
             )
-            await edit(msg, f"Диалог с {uid} уже завершён.", kb)
         else:
             pp = peer_panel(uid)
             if pp:
                 await edit(msg, pp[0], pp[1])
     elif act == "pban":
         await do_ban(int(p[2]))
-        await edit(msg, f"🚫 {p[2]} забанен, диалог завершён.", back_kb())
+        await edit(msg, f"🚫 <code>{p[2]}</code> забанен, диалог завершён.", back_kb())
     elif act == "refs":
         await msg.answer(refs_text(int(p[2])))
 
@@ -827,7 +908,7 @@ async def adm_cb(c: CallbackQuery):
 @dp.message(Command("user"), PRIVATE, ADMIN)
 async def user_cmd(m: Message, command: CommandObject):
     if not (command.args and command.args.strip().isdigit()):
-        await m.answer("Использование: /user <id>")
+        await m.answer("Использование: /user [id]")
         return
     p = profile(int(command.args.strip()))
     if not p:
@@ -852,31 +933,31 @@ async def admin_find(m: Message):
 @dp.message(Command("ban"), PRIVATE, ADMIN)
 async def ban(m: Message, command: CommandObject):
     if not (command.args and command.args.isdigit()):
-        await m.answer("Использование: /ban <id>")
+        await m.answer("Использование: /ban [id]")
         return
     await do_ban(int(command.args))
-    await m.answer("Забанен.")
+    await m.answer("🚫 Забанен.")
 
 
 @dp.message(Command("unban"), PRIVATE, ADMIN)
 async def unban(m: Message, command: CommandObject):
     if not (command.args and command.args.isdigit()):
-        await m.answer("Использование: /unban <id>")
+        await m.answer("Использование: /unban [id]")
         return
     db.execute("UPDATE users SET banned=0 WHERE id=?", (int(command.args),))
     db.commit()
-    await m.answer("Разбанен.")
+    await m.answer("✅ Разбанен.")
 
 
 @dp.message(Command("givevip"), PRIVATE, ADMIN)
 async def givevip(m: Message, command: CommandObject):
     parts = (command.args or "").split()
     if len(parts) != 2 or not all(x.isdigit() for x in parts):
-        await m.answer("Использование: /givevip <id> <дни>")
+        await m.answer("Использование: /givevip [id] [дни]")
         return
     ensure_user(int(parts[0]))
     add_vip(int(parts[0]), int(parts[1]))
-    await m.answer("VIP выдан.")
+    await m.answer("💎 VIP выдан.")
 
 
 @dp.message(Command("stats"), PRIVATE, ADMIN)
@@ -893,7 +974,7 @@ async def photos(m: Message, command: CommandObject):
 @dp.message(Command("refs"), PRIVATE, ADMIN)
 async def refs(m: Message, command: CommandObject):
     if not (command.args and command.args.isdigit()):
-        await m.answer("Использование: /refs <id пригласившего>")
+        await m.answer("Использование: /refs [id пригласившего]")
         return
     await m.answer(refs_text(int(command.args)))
 
@@ -908,8 +989,8 @@ async def count_message(uid: int, partner: int):
     ).fetchone()
     if not row:
         return
-    referrer, paid, msgs, gender = row
-    if not referrer or paid or msgs < REF_MIN_MSGS or not gender:
+    referrer, paid_, msgs, gender = row
+    if not referrer or paid_ or msgs < REF_MIN_MSGS or not gender:
         return
     if partner == referrer:  # сообщения самому пригласившему не считаются
         return
@@ -924,14 +1005,15 @@ async def count_message(uid: int, partner: int):
         return
     today = db.execute(
         "SELECT COUNT(*) FROM ref_rewards "
-        "WHERE referrer=? AND ts > datetime('now','-1 day')",
+        "WHERE referrer=? AND ts > now() - interval '1 day'",
         (referrer,),
     ).fetchone()[0]
     if today >= REF_DAILY_CAP:
         return  # останется в ожидании, засчитается позже
     db.execute("UPDATE users SET ref_paid=1 WHERE id=?", (uid,))
     db.execute(
-        "INSERT OR IGNORE INTO ref_rewards (referrer, invited) VALUES (?, ?)",
+        "INSERT INTO ref_rewards (referrer, invited) VALUES (?, ?) "
+        "ON CONFLICT (invited) DO NOTHING",
         (referrer, uid),
     )
     db.execute("UPDATE users SET refs=refs+1 WHERE id=?", (referrer,))
@@ -939,7 +1021,8 @@ async def count_message(uid: int, partner: int):
     add_vip(referrer, REF_DAYS)
     try:
         await bot.send_message(
-            referrer, f"🎉 Друг начал общаться по твоей ссылке! +{REF_DAYS} дн. VIP."
+            referrer,
+            f"🎉 <b>Друг начал общаться по твоей ссылке!</b>\n💎 +{REF_DAYS} дн. VIP",
         )
     except Exception:
         pass
@@ -948,11 +1031,13 @@ async def count_message(uid: int, partner: int):
 @dp.message(PRIVATE)
 async def relay(m: Message):
     if m.text and m.text.startswith("/"):
-        await m.answer("Неизвестная команда.")
+        await m.answer("🤷 Неизвестная команда. Открой меню: /help")
         return
     partner = pairs.get(m.from_user.id)
     if not partner:
-        await m.answer("Ты не в диалоге. Нажми «🔎 Поиск».")
+        await m.answer(
+            "💤 <b>Ты сейчас не в диалоге</b>\n\n<i>Нажми «🚀 Найти собеседника».</i>"
+        )
         return
     if m.photo:
         db.execute(
@@ -961,9 +1046,10 @@ async def relay(m: Message):
         )
         db.commit()
     try:
-        await m.copy_to(partner)  # без пометки "переслано" — анонимно
+        # без пометки "переслано" — анонимно; parse_mode=None сохраняет оригинальное форматирование
+        await m.copy_to(partner, parse_mode=None)
     except Exception:
-        await m.answer("Не удалось доставить сообщение.")
+        await m.answer("⚠️ Не удалось доставить сообщение.")
         return
     await count_message(m.from_user.id, partner)
 
@@ -989,6 +1075,33 @@ async def keep_alive():
                 pass
 
 
+async def setup_profile():
+    """Меню команд и описание бота в Telegram."""
+    try:
+        await bot.set_my_commands(
+            [
+                BotCommand(command="start", description="🚀 Запустить бота"),
+                BotCommand(command="search", description="🔎 Найти собеседника"),
+                BotCommand(command="next", description="⏭ Следующий собеседник"),
+                BotCommand(command="stop", description="⛔ Завершить диалог"),
+                BotCommand(command="report", description="🚩 Пожаловаться"),
+                BotCommand(command="vip", description="💎 VIP за звёзды"),
+                BotCommand(command="ref", description="👥 Пригласить друга"),
+                BotCommand(command="help", description="ℹ️ Помощь"),
+            ]
+        )
+        await bot.set_my_short_description("🎭 Анонимный чат: общайся с незнакомцами без имён")
+        await bot.set_my_description(
+            "🎭 Анонимный чат\n\n"
+            "Общайся с незнакомцами без имён и профилей. Выбери пол, нажми "
+            "«Найти собеседника» и начинай!\n\n"
+            "💎 VIP открывает поиск по полу.\n"
+            "Для модерации администратор может видеть ID, имя аккаунта и фото из чата."
+        )
+    except Exception:
+        pass
+
+
 async def main():
     port = int(os.getenv("PORT", "0"))
     if port:  # на Render PORT задаётся автоматически
@@ -998,6 +1111,7 @@ async def main():
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", port).start()
         keep_task = asyncio.create_task(keep_alive())  # noqa: F841
+    await setup_profile()
     await dp.start_polling(bot)
 
 
