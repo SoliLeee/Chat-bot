@@ -4,6 +4,7 @@ import sqlite3
 import time
 from datetime import datetime
 
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -186,6 +187,8 @@ HELP = (
     "/report — пожаловаться на собеседника\n"
     "/vip — статус VIP\n"
     "/ref — пригласить друга\n\n"
+    "⚠️ Для модерации администратор может видеть ID и имя аккаунта, "
+    "а также фото, отправленные в чат. Собеседнику твои данные не показываются."
 )
 
 
@@ -970,6 +973,22 @@ async def health(request):
     return web.Response(text="ok")
 
 
+async def keep_alive():
+    """Раз в 10 минут обращается к собственному адресу, чтобы Render не усыплял сервис."""
+    url = os.getenv("RENDER_EXTERNAL_URL")  # Render задаёт его сам
+    if not url:
+        return
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        while True:
+            await asyncio.sleep(600)
+            try:
+                async with session.get(url) as resp:
+                    await resp.read()
+            except Exception:
+                pass
+
+
 async def main():
     port = int(os.getenv("PORT", "0"))
     if port:  # на Render PORT задаётся автоматически
@@ -978,6 +997,7 @@ async def main():
         runner = web.AppRunner(app)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", port).start()
+        keep_task = asyncio.create_task(keep_alive())  # noqa: F841
     await dp.start_polling(bot)
 
 
